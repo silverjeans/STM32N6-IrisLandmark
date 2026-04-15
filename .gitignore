@@ -1,0 +1,27 @@
+# Build outputs
+**/Debug/
+**/Release/
+**/*.o
+**/*.d
+**/*.elf
+**/*.bin
+**/*.map
+**/*.list
+**/*.su
+**/*.cyclo
+
+# IDE settings (user-specific)
+.settings/
+*.launch
+
+# Large binary files (model weights - regenerate with stedgeai)
+Model/STM32N6570-DK/network_data.hex
+Model/STM32N6570-DK/network_data.xSPI2.bin
+Model/st_ai_output*/
+Model/saved_model*/
+
+# Temporary
+*.tmp
+*.bak
+Thumbs.db
+.DS_Store

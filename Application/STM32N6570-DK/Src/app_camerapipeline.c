@@ -95,10 +95,11 @@ static void DCMIPP_PipeInitNn(uint32_t *pitch)
     aspect_ratio = CMW_Aspect_ratio_fit;
   }
 
-  dcmipp_conf.output_width = STAI_NETWORK_IN_1_WIDTH;
-  dcmipp_conf.output_height = STAI_NETWORK_IN_1_HEIGHT;
+  /* Capture larger area for center-crop pipeline (192x192 → crop → 64x64) */
+  dcmipp_conf.output_width = CAM_NN_WIDTH;
+  dcmipp_conf.output_height = CAM_NN_HEIGHT;
   dcmipp_conf.output_format = DCMIPP_PIXEL_PACKER_FORMAT_RGB888_YUV444_1;
-  dcmipp_conf.output_bpp = STAI_NETWORK_IN_1_CHANNEL;
+  dcmipp_conf.output_bpp = 3;
   dcmipp_conf.mode = aspect_ratio;
   dcmipp_conf.enable_swap = COLOR_MODE;
   dcmipp_conf.enable_gamma_conversion = 0;

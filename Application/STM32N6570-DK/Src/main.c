@@ -2,7 +2,7 @@
  ******************************************************************************
  * @file    main.c
  * @author  GPM Application Team
- *
+ * @brief   Iris Landmark detection on STM32N6 NPU (MediaPipe Iris 128x128)
  ******************************************************************************
  * @attention
  *
@@ -26,7 +26,6 @@
 #include "stm32_lcd.h"
 #include "app_fuseprogramming.h"
 #include "stm32_lcd_ex.h"
-#include "app_postprocess.h"
 #include "stai.h"
 #include "stai_network.h"
 #include "app_camerapipeline.h"
@@ -35,8 +34,6 @@
 #include "app_config.h"
 #include "crop_img.h"
 #include "stlogo.h"
-
-CLASSES_TABLE;
 
 #define LCD_FG_WIDTH  SCREEN_WIDTH
 #define LCD_FG_HEIGHT SCREEN_HEIGHT
@@ -48,7 +45,6 @@ CLASSES_TABLE;
 #ifndef APP_VERSION_STRING
 #define APP_VERSION_STRING "unversioned"
 #endif
-
 
 typedef struct
 {
@@ -78,50 +74,29 @@ Rectangle_TypeDef lcd_fg_area = {
   .YSize = LCD_FG_HEIGHT,
 };
 
-#define NUMBER_COLORS 10
-const uint32_t colors[NUMBER_COLORS] = {
-    UTIL_LCD_COLOR_GREEN,
-    UTIL_LCD_COLOR_RED,
-    UTIL_LCD_COLOR_CYAN,
-    UTIL_LCD_COLOR_MAGENTA,
-    UTIL_LCD_COLOR_YELLOW,
-    UTIL_LCD_COLOR_GRAY,
-    UTIL_LCD_COLOR_BLACK,
-    UTIL_LCD_COLOR_BROWN,
-    UTIL_LCD_COLOR_BLUE,
-    UTIL_LCD_COLOR_ORANGE
-};
-
-#if POSTPROCESS_TYPE == POSTPROCESS_OD_YOLO_V2_UI
-  od_yolov2_pp_static_param_t pp_params;
-#elif POSTPROCESS_TYPE == POSTPROCESS_OD_YOLO_V5_UU
-  od_yolov5_pp_static_param_t pp_params;
-#elif POSTPROCESS_TYPE == POSTPROCESS_OD_YOLO_V8_UI
-  od_yolov8_pp_static_param_t pp_params;
-#elif POSTPROCESS_TYPE == POSTPROCESS_OD_ST_YOLOX_UI
-  od_st_yolox_pp_static_param_t pp_params;
-#elif POSTPROCESS_TYPE == POSTPROCESS_OD_SSD_UI
-  od_ssd_pp_static_param_t pp_params;
-#elif POSTPROCESS_TYPE == POSTPROCESS_OD_ST_YOLOD_UI
-  od_yolo_d_pp_static_param_t pp_params;
-#elif POSTPROCESS_TYPE == POSTPROCESS_OD_BLAZEFACE_UI
-  od_blazeface_pp_static_param_t pp_params;
-#else
-  #error "PostProcessing type not supported"
-#endif
-
 UART_HandleTypeDef huart1;
 volatile int32_t cameraFrameReceived;
 stai_ptr nn_in;
 BSP_LCD_LayerConfig_t LayerConfig = {0};
-void* pp_input;
-od_pp_out_t pp_output;
 
 #define ALIGN_TO_16(value) (((value) + 15) & ~15)
 
+/* Model input is float32 [0..1] 64x64 - DCMIPP captures 192x192 uint8, we crop+resize */
+#define NN_INPUT_WIDTH   STAI_NETWORK_IN_1_WIDTH   /* 64 */
+#define NN_INPUT_HEIGHT  STAI_NETWORK_IN_1_HEIGHT  /* 64 */
+#define NN_INPUT_CH      STAI_NETWORK_IN_1_CHANNEL /* 3 */
+
+/* Buffer for camera 192x192 uint8 output (DCMIPP writes here) */
+__attribute__ ((section (".psram_bss")))
+__attribute__ ((aligned (32)))
+static uint8_t camera_nn_buffer[CAM_NN_WIDTH * CAM_NN_HEIGHT * 3];
+
+/* Buffer for cropped+resized 64x64 uint8 (intermediate) */
+static uint8_t crop_buffer[NN_INPUT_WIDTH * NN_INPUT_HEIGHT * NN_INPUT_CH];
+
 /* for models not multiple of 16; needs a working buffer */
-#if (STAI_NETWORK_IN_1_WIDTH * STAI_NETWORK_IN_1_CHANNEL) != ALIGN_TO_16(STAI_NETWORK_IN_1_WIDTH * STAI_NETWORK_IN_1_CHANNEL)
-#define DCMIPP_OUT_NN_LEN (ALIGN_TO_16(STAI_NETWORK_IN_1_WIDTH * STAI_NETWORK_IN_1_CHANNEL) * STAI_NETWORK_IN_1_HEIGHT)
+#if (NN_INPUT_WIDTH * NN_INPUT_CH) != ALIGN_TO_16(NN_INPUT_WIDTH * NN_INPUT_CH)
+#define DCMIPP_OUT_NN_LEN (ALIGN_TO_16(NN_INPUT_WIDTH * NN_INPUT_CH) * NN_INPUT_HEIGHT)
 #define DCMIPP_OUT_NN_BUFF_LEN (DCMIPP_OUT_NN_LEN + 32 - DCMIPP_OUT_NN_LEN%32)
 
 __attribute__ ((aligned (32)))
@@ -146,7 +121,6 @@ static void SystemClock_Config(void);
 static void CONSOLE_Config(void);
 static void NPURam_enable(void);
 static void NPUCache_config(void);
-static void Display_NetworkOutput(od_pp_out_t *p_postprocess, uint32_t inference_ms);
 static void LCD_init(void);
 static void Security_Config(void);
 static void set_clk_sleep_mode(void);
@@ -155,6 +129,10 @@ static void Display_WelcomeScreen(void);
 static void Hardware_init(void);
 static void Run_Inference(stai_network *network_instance);
 static void NeuralNetwork_init(uint32_t *nn_in_length, stai_ptr *nn_out, stai_size *number_output, int32_t nn_out_len[]);
+static void Display_IrisLandmarks(float *iris_pts, float *eye_pts, uint32_t inference_ms);
+static void Convert_uint8_to_float32_normalized(const uint8_t *src, float *dst, uint32_t count);
+static void CenterCrop_and_Resize(const uint8_t *src, uint32_t src_w, uint32_t src_h,
+                                   uint8_t *dst, uint32_t dst_w, uint32_t dst_h, float crop_ratio);
 
 
 /**
@@ -168,7 +146,7 @@ int main(void)
 
   /*** App header *************************************************************/
   printf("========================================\n");
-  printf("STM32N6-GettingStarted-ObjectDetection %s (%s)\n", APP_VERSION_STRING, APP_GIT_SHA1_STRING);
+  printf("IrisLandmark-STM32N6 %s (%s)\n", APP_VERSION_STRING, APP_GIT_SHA1_STRING);
   printf("Build date & time: %s %s\n", __DATE__, __TIME__);
   #if defined(__GNUC__)
   printf("Compiler: GCC %d.%d.%d\n", __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__);
@@ -180,6 +158,7 @@ int main(void)
   printf("HAL: %lu.%lu.%lu\n", __STM32N6xx_HAL_VERSION_MAIN, __STM32N6xx_HAL_VERSION_SUB1, __STM32N6xx_HAL_VERSION_SUB2);
   printf("STEdgeAI Tools: %d.%d.%d\n", STAI_TOOLS_VERSION_MAJOR, STAI_TOOLS_VERSION_MINOR, STAI_TOOLS_VERSION_MICRO);
   printf("NN model: %s\n", STAI_NETWORK_ORIGIN_MODEL_NAME);
+  printf("NN input: %dx%dx%d (float32, normalized 0..1)\n", NN_INPUT_WIDTH, NN_INPUT_HEIGHT, NN_INPUT_CH);
   printf("========================================\n");
 
   /*** NN Init ****************************************************************/
@@ -191,13 +170,11 @@ int main(void)
 
   NeuralNetwork_init(&nn_in_len, nn_out, &number_output, nn_out_len);
 
-  /*** Post Processing Init ***************************************************/
-  stai_network_info info;
-  int ret;
-
-  ret = stai_network_get_info(network_context, &info);
-  assert(ret == STAI_SUCCESS);
-  app_postprocess_init(&pp_params, &info);
+  printf("NN outputs: %d\n", (int)number_output);
+  for (int i = 0; i < (int)number_output; i++)
+  {
+    printf("  Output[%d]: %d bytes\n", i, nn_out_len[i]);
+  }
 
   /*** Camera Init ************************************************************/
   CameraPipeline_Init(&lcd_bg_area.XSize, &lcd_bg_area.YSize, &pitch_nn);
@@ -207,57 +184,163 @@ int main(void)
   /* Start LCD Display camera pipe stream */
   CameraPipeline_DisplayPipe_Start(lcd_bg_buffer, CMW_MODE_CONTINUOUS);
 
+  printf("Camera pipeline started. %dx%d capture -> center crop -> %dx%d -> Iris\n",
+         CAM_NN_WIDTH, CAM_NN_HEIGHT, NN_INPUT_WIDTH, NN_INPUT_HEIGHT);
+
   /*** App Loop ***************************************************************/
   while (1)
   {
     CameraPipeline_IspUpdate();
 
-    if (pitch_nn != (STAI_NETWORK_IN_1_WIDTH * STAI_NETWORK_IN_1_CHANNEL))
-    {
-      /* Start NN camera single capture Snapshot */
-      CameraPipeline_NNPipe_Start(dcmipp_out_nn, CMW_MODE_SNAPSHOT);
-    }
-    else
-    {
-      /* Start NN camera single capture Snapshot */
-      CameraPipeline_NNPipe_Start(nn_in, CMW_MODE_SNAPSHOT);
-    }
+    /* Capture 192x192 uint8 from camera */
+    CameraPipeline_NNPipe_Start(camera_nn_buffer, CMW_MODE_SNAPSHOT);
 
     while (cameraFrameReceived == 0) {};
     cameraFrameReceived = 0;
 
+    SCB_InvalidateDCache_by_Addr(camera_nn_buffer, sizeof(camera_nn_buffer));
+
+    /* Center crop 192x192 -> 96x96 center region -> resize to 64x64 */
+    CenterCrop_and_Resize(camera_nn_buffer, CAM_NN_WIDTH, CAM_NN_HEIGHT,
+                          crop_buffer, NN_INPUT_WIDTH, NN_INPUT_HEIGHT, CROP_RATIO);
+
+    /* Convert uint8 [0..255] -> float32 [0..1] */
+    Convert_uint8_to_float32_normalized(crop_buffer, (float *)nn_in, NN_INPUT_WIDTH * NN_INPUT_HEIGHT * NN_INPUT_CH);
+    SCB_CleanInvalidateDCache_by_Addr(nn_in, nn_in_len);
+
     uint32_t ts[2] = { 0 };
-
-    if (pitch_nn != (STAI_NETWORK_IN_1_WIDTH * STAI_NETWORK_IN_1_CHANNEL))
-    {
-      SCB_InvalidateDCache_by_Addr(dcmipp_out_nn, sizeof(dcmipp_out_nn));
-    /*
-     * Crop the image if the neural network (NN) input dimensions are not a multiple of 16.
-     * The DCMIPP hardware requires the output image dimensions to be multiples of 16.
-     * This ensures compatibility with the NN input dimensions.
-     */
-      img_crop(dcmipp_out_nn, nn_in, pitch_nn, STAI_NETWORK_IN_1_WIDTH, STAI_NETWORK_IN_1_HEIGHT, STAI_NETWORK_IN_1_CHANNEL);
-      SCB_CleanInvalidateDCache_by_Addr(nn_in, nn_in_len);
-    }
-
     ts[0] = HAL_GetTick();
-    /* run ATON inference */
+    /* Run ATON inference */
     Run_Inference(network_context);
     ts[1] = HAL_GetTick();
 
-    int32_t ret = app_postprocess_run((void **) nn_out, number_output, &pp_output, &pp_params);
-    assert(ret == 0);
+    /* nn_out[0] = eye landmarks [1, 213] float32
+     * nn_out[1] = iris landmarks [1, 15] float32 */
+    float *eye_landmarks = (float *)nn_out[0];
+    float *iris_landmarks = (float *)nn_out[1];
 
-    Display_NetworkOutput(&pp_output, ts[1] - ts[0]);
-    /* Discard nn_out region (used by pp_input and pp_outputs variables) to avoid Dcache evictions during nn inference */
-    for (int i = 0; i < number_output; i++)
+    /* Kalman filter for iris center to reduce jitter while keeping fast response */
     {
-      void *tmp = nn_out[i];
-      SCB_InvalidateDCache_by_Addr(tmp, nn_out_len[i]);
+      /* Kalman state: [x, y, vx, vy] (position + velocity) */
+      static float kf_x = 0, kf_y = 0;       /* estimated position */
+      static float kf_vx = 0, kf_vy = 0;      /* estimated velocity */
+      static float kf_px = 100, kf_py = 100;   /* position uncertainty */
+      static float kf_pvx = 100, kf_pvy = 100; /* velocity uncertainty */
+      static int kf_init = 0;
+
+      float raw_x = iris_landmarks[IRIS_CENTER_INDEX * 3 + 0];
+      float raw_y = iris_landmarks[IRIS_CENTER_INDEX * 3 + 1];
+
+      /* Tuning parameters */
+      float Q_pos = 0.1f;   /* process noise: position (작을수록 부드러움) */
+      float Q_vel = 0.01f;  /* process noise: velocity */
+      float R = 2.0f;       /* measurement noise (클수록 측정값 덜 신뢰) */
+
+      if (!kf_init)
+      {
+        kf_x = raw_x; kf_y = raw_y;
+        kf_vx = 0; kf_vy = 0;
+        kf_init = 1;
+      }
+
+      /* Predict */
+      kf_x += kf_vx;
+      kf_y += kf_vy;
+      kf_px += kf_pvx + Q_pos;
+      kf_py += kf_pvy + Q_pos;
+      kf_pvx += Q_vel;
+      kf_pvy += Q_vel;
+
+      /* Update (Kalman gain) */
+      float kx = kf_px / (kf_px + R);
+      float ky = kf_py / (kf_py + R);
+
+      /* Velocity update (from position change) */
+      kf_vx = kf_vx + 0.3f * ((raw_x - kf_x) - kf_vx);
+      kf_vy = kf_vy + 0.3f * ((raw_y - kf_y) - kf_vy);
+
+      /* Position update */
+      kf_x += kx * (raw_x - kf_x);
+      kf_y += ky * (raw_y - kf_y);
+      kf_px *= (1.0f - kx);
+      kf_py *= (1.0f - ky);
+
+      /* Overwrite iris center with filtered value */
+      static float filtered_iris[15];
+      memcpy(filtered_iris, iris_landmarks, sizeof(filtered_iris));
+      filtered_iris[IRIS_CENTER_INDEX * 3 + 0] = kf_x;
+      filtered_iris[IRIS_CENTER_INDEX * 3 + 1] = kf_y;
+      iris_landmarks = filtered_iris;
+    }
+
+    Display_IrisLandmarks(iris_landmarks, eye_landmarks, ts[1] - ts[0]);
+
+    /* Discard nn_out to avoid Dcache evictions during next inference */
+    for (int i = 0; i < (int)number_output; i++)
+    {
+      SCB_InvalidateDCache_by_Addr(nn_out[i], nn_out_len[i]);
     }
   }
 }
 
+/**
+ * @brief Convert uint8 pixel data to normalized float32 for NPU input
+ *        Maps [0..255] -> [0.0..1.0]
+ */
+static void Convert_uint8_to_float32_normalized(const uint8_t *src, float *dst, uint32_t count)
+{
+  const float scale = 1.0f / 255.0f;
+  for (uint32_t i = 0; i < count; i++)
+  {
+    dst[i] = (float)src[i] * scale;
+  }
+}
+
+/**
+ * @brief Center crop + bilinear resize
+ *        Crops center (crop_ratio) of src, then resizes to dst_w x dst_h
+ *        Bilinear interpolation for smoother output than nearest-neighbor
+ */
+static void CenterCrop_and_Resize(const uint8_t *src, uint32_t src_w, uint32_t src_h,
+                                   uint8_t *dst, uint32_t dst_w, uint32_t dst_h, float crop_ratio)
+{
+  /* Calculate crop region */
+  uint32_t crop_w = (uint32_t)(src_w * crop_ratio);
+  uint32_t crop_h = (uint32_t)(src_h * crop_ratio);
+  uint32_t crop_x0 = (src_w - crop_w) / 2;
+  uint32_t crop_y0 = (src_h - crop_h) / 2;
+
+  /* Bilinear resize from crop region to dst */
+  for (uint32_t dy = 0; dy < dst_h; dy++)
+  {
+    float src_yf = (float)dy * (float)(crop_h - 1) / (float)(dst_h - 1);
+    uint32_t sy0 = (uint32_t)src_yf;
+    uint32_t sy1 = (sy0 + 1 < crop_h) ? sy0 + 1 : sy0;
+    float fy = src_yf - (float)sy0;
+
+    for (uint32_t dx = 0; dx < dst_w; dx++)
+    {
+      float src_xf = (float)dx * (float)(crop_w - 1) / (float)(dst_w - 1);
+      uint32_t sx0 = (uint32_t)src_xf;
+      uint32_t sx1 = (sx0 + 1 < crop_w) ? sx0 + 1 : sx0;
+      float fx = src_xf - (float)sx0;
+
+      /* Four source pixel indices */
+      uint32_t i00 = ((crop_y0 + sy0) * src_w + (crop_x0 + sx0)) * 3;
+      uint32_t i10 = ((crop_y0 + sy0) * src_w + (crop_x0 + sx1)) * 3;
+      uint32_t i01 = ((crop_y0 + sy1) * src_w + (crop_x0 + sx0)) * 3;
+      uint32_t i11 = ((crop_y0 + sy1) * src_w + (crop_x0 + sx1)) * 3;
+
+      uint32_t dst_idx = (dy * dst_w + dx) * 3;
+      for (int ch = 0; ch < 3; ch++)
+      {
+        float val = (1-fx)*(1-fy)*src[i00+ch] + fx*(1-fy)*src[i10+ch]
+                  + (1-fx)*fy*src[i01+ch] + fx*fy*src[i11+ch];
+        dst[dst_idx + ch] = (uint8_t)(val + 0.5f);
+      }
+    }
+  }
+}
 
 static void Hardware_init(void)
 {
@@ -303,7 +386,6 @@ static void Hardware_init(void)
 
   IAC_Config();
   set_clk_sleep_mode();
-
 }
 
 static void Run_Inference(stai_network *network_instance) {
@@ -344,7 +426,7 @@ static void NeuralNetwork_init(uint32_t *nn_in_length, stai_ptr *nn_out, stai_si
   /* Get the output buffers size & address */
   ret = stai_network_get_outputs(network_context, nn_out, number_output);
   assert(ret == STAI_SUCCESS);
-  for (int i = 0; i < *number_output; i++)
+  for (int i = 0; i < (int)*number_output; i++)
   {
     nn_out_len[i] = info.outputs[i].size_bytes;
   }
@@ -376,18 +458,14 @@ static void NPURam_enable(void)
 static void set_clk_sleep_mode(void)
 {
   /*** Enable sleep mode support during NPU inference *************************/
-  /* Configure peripheral clocks to remain active during sleep mode */
-  /* Keep all IP's enabled during WFE so they can wake up CPU. Fine tune
-   * this if you want to save maximum power
-   */
-  __HAL_RCC_XSPI1_CLK_SLEEP_ENABLE();    /* For display frame buffer */
-  __HAL_RCC_XSPI2_CLK_SLEEP_ENABLE();    /* For NN weights */
-  __HAL_RCC_NPU_CLK_SLEEP_ENABLE();      /* For NN inference */
-  __HAL_RCC_CACHEAXI_CLK_SLEEP_ENABLE(); /* For NN inference */
-  __HAL_RCC_LTDC_CLK_SLEEP_ENABLE();     /* For display */
-  __HAL_RCC_DMA2D_CLK_SLEEP_ENABLE();    /* For display */
-  __HAL_RCC_DCMIPP_CLK_SLEEP_ENABLE();   /* For camera configuration retention */
-  __HAL_RCC_CSI_CLK_SLEEP_ENABLE();      /* For camera configuration retention */
+  __HAL_RCC_XSPI1_CLK_SLEEP_ENABLE();
+  __HAL_RCC_XSPI2_CLK_SLEEP_ENABLE();
+  __HAL_RCC_NPU_CLK_SLEEP_ENABLE();
+  __HAL_RCC_CACHEAXI_CLK_SLEEP_ENABLE();
+  __HAL_RCC_LTDC_CLK_SLEEP_ENABLE();
+  __HAL_RCC_DMA2D_CLK_SLEEP_ENABLE();
+  __HAL_RCC_DCMIPP_CLK_SLEEP_ENABLE();
+  __HAL_RCC_CSI_CLK_SLEEP_ENABLE();
 
   __HAL_RCC_FLEXRAM_MEM_CLK_SLEEP_ENABLE();
   __HAL_RCC_AXISRAM1_MEM_CLK_SLEEP_ENABLE();
@@ -395,8 +473,7 @@ static void set_clk_sleep_mode(void)
   __HAL_RCC_AXISRAM3_MEM_CLK_SLEEP_ENABLE();
   __HAL_RCC_AXISRAM4_MEM_CLK_SLEEP_ENABLE();
   __HAL_RCC_AXISRAM5_MEM_CLK_SLEEP_ENABLE();
-  __HAL_RCC_AXISRAM6_MEM_CLK_SLEEP_ENABLE(); 
-
+  __HAL_RCC_AXISRAM6_MEM_CLK_SLEEP_ENABLE();
 }
 
 static void NPUCache_config(void)
@@ -426,7 +503,6 @@ static void Security_Config(void)
 
 static void IAC_Config(void)
 {
-/* Configure IAC to trap illegal access events */
   __HAL_RCC_IAC_CLK_ENABLE();
   __HAL_RCC_IAC_FORCE_RESET();
   __HAL_RCC_IAC_RELEASE_RESET();
@@ -440,41 +516,83 @@ void IAC_IRQHandler(void)
 }
 
 /**
-* @brief Display Neural Network output classification results as well as other performances informations
-*
-* @param p_postprocess pointer to postprocessing output
-* @param inference_ms inference time in ms
-*/
-static void Display_NetworkOutput(od_pp_out_t *p_postprocess, uint32_t inference_ms)
+ * @brief Display Iris landmarks on LCD overlay and print via UART
+ *
+ * Iris landmark coordinates are in pixel space of the NN input (128x128).
+ * We normalize to [0..1] then scale to LCD background area.
+ *
+ * Output 2 (iris): 5 points x (x,y,z) = 15 floats
+ *   [0] = iris center, [1] = top, [2] = right, [3] = bottom, [4] = left
+ *
+ * Output 1 (eye): 71 points x (x,y,z) = 213 floats
+ */
+static void Display_IrisLandmarks(float *iris_pts, float *eye_pts, uint32_t inference_ms)
 {
-
-  od_pp_outBuffer_t *rois = p_postprocess->pOutBuff;
-  uint32_t nb_rois = p_postprocess->nb_detect;
   int ret;
 
   ret = HAL_LTDC_SetAddress_NoReload(&hlcd_ltdc, (uint32_t) lcd_fg_buffer[lcd_fg_buffer_rd_idx], LTDC_LAYER_2);
   assert(ret == HAL_OK);
 
-  /* Draw bounding boxes */
-  UTIL_LCD_FillRect(lcd_fg_area.X0, lcd_fg_area.Y0, lcd_fg_area.XSize, lcd_fg_area.YSize, 0x00000000); /* Clear previous boxes */
-  for (int32_t i = 0; i < nb_rois; i++)
+  /* Clear foreground */
+  UTIL_LCD_FillRect(lcd_fg_area.X0, lcd_fg_area.Y0, lcd_fg_area.XSize, lcd_fg_area.YSize, 0x00000000);
+
+  /* Extract iris center (index 0) - coordinates are in 64x64 crop space */
+  float iris_cx = iris_pts[IRIS_CENTER_INDEX * 3 + 0];
+  float iris_cy = iris_pts[IRIS_CENTER_INDEX * 3 + 1];
+
+  /* Map from 64x64 crop space → 192x192 camera space → [0..1] normalized
+   * The crop region is center CROP_RATIO of 192x192
+   * crop_offset = (1 - CROP_RATIO) / 2 = 0.25 (for CROP_RATIO=0.5)
+   * norm = crop_offset + (iris / 64) * CROP_RATIO
+   */
+  float crop_offset = (1.0f - CROP_RATIO) / 2.0f;
+  float norm_x = crop_offset + (iris_cx / (float)NN_INPUT_WIDTH) * CROP_RATIO;
+  float norm_y = crop_offset + (iris_cy / (float)NN_INPUT_HEIGHT) * CROP_RATIO;
+
+  /* Clamp */
+  if (norm_x < 0.0f) norm_x = 0.0f;
+  if (norm_x > 1.0f) norm_x = 1.0f;
+  if (norm_y < 0.0f) norm_y = 0.0f;
+  if (norm_y > 1.0f) norm_y = 1.0f;
+
+  /* Map to LCD background area */
+  uint32_t scr_x = (uint32_t)(norm_x * (float)lcd_bg_area.XSize) + lcd_bg_area.X0;
+  uint32_t scr_y = (uint32_t)(norm_y * (float)lcd_bg_area.YSize) + lcd_bg_area.Y0;
+
+  /* Draw crosshair at iris center */
+  uint32_t cross_size = 15;
+  uint32_t x_min = (scr_x > cross_size) ? (scr_x - cross_size) : 0;
+  uint32_t x_max = (scr_x + cross_size < lcd_fg_area.XSize) ? (scr_x + cross_size) : lcd_fg_area.XSize - 1;
+  uint32_t y_min = (scr_y > cross_size) ? (scr_y - cross_size) : 0;
+  uint32_t y_max = (scr_y + cross_size < lcd_fg_area.YSize) ? (scr_y + cross_size) : lcd_fg_area.YSize - 1;
+
+  /* Horizontal line */
+  UTIL_LCD_DrawHLine(x_min, scr_y, x_max - x_min, UTIL_LCD_COLOR_GREEN);
+  /* Vertical line */
+  UTIL_LCD_DrawVLine(scr_x, y_min, y_max - y_min, UTIL_LCD_COLOR_GREEN);
+
+  /* Draw iris contour (4 points: top, right, bottom, left) */
+  for (int i = 1; i < IRIS_NUM_IRIS_LANDMARKS; i++)
   {
-    uint32_t x0 = (uint32_t) ((rois[i].x_center - rois[i].width / 2) * ((float32_t) lcd_bg_area.XSize)) + lcd_bg_area.X0;
-    uint32_t y0 = (uint32_t) ((rois[i].y_center - rois[i].height / 2) * ((float32_t) lcd_bg_area.YSize));
-    uint32_t width = (uint32_t) (rois[i].width * ((float32_t) lcd_bg_area.XSize));
-    uint32_t height = (uint32_t) (rois[i].height * ((float32_t) lcd_bg_area.YSize));
-    /* Draw boxes without going outside of the image to avoid clearing the text area to clear the boxes */
-    x0 = x0 < lcd_bg_area.X0 + lcd_bg_area.XSize ? x0 : lcd_bg_area.X0 + lcd_bg_area.XSize - 1;
-    y0 = y0 < lcd_bg_area.Y0 + lcd_bg_area.YSize ? y0 : lcd_bg_area.Y0 + lcd_bg_area.YSize  - 1;
-    width = ((x0 + width) < lcd_bg_area.X0 + lcd_bg_area.XSize) ? width : (lcd_bg_area.X0 + lcd_bg_area.XSize - x0 - 1);
-    height = ((y0 + height) < lcd_bg_area.Y0 + lcd_bg_area.YSize) ? height : (lcd_bg_area.Y0 + lcd_bg_area.YSize - y0 - 1);
-    UTIL_LCD_DrawRect(x0, y0, width, height, colors[rois[i].class_index % NUMBER_COLORS]);
-    UTIL_LCDEx_PrintfAt(x0, y0, LEFT_MODE, classes_table[rois[i].class_index]);
-    UTIL_LCDEx_PrintfAt(-x0-width, y0, RIGHT_MODE, "%.0f%%", rois[i].conf*100.0f);
+    float px = crop_offset + (iris_pts[i * 3 + 0] / (float)NN_INPUT_WIDTH) * CROP_RATIO;
+    float py = crop_offset + (iris_pts[i * 3 + 1] / (float)NN_INPUT_HEIGHT) * CROP_RATIO;
+    if (px < 0.0f) px = 0.0f; if (px > 1.0f) px = 1.0f;
+    if (py < 0.0f) py = 0.0f; if (py > 1.0f) py = 1.0f;
+
+    uint32_t sx = (uint32_t)(px * (float)lcd_bg_area.XSize) + lcd_bg_area.X0;
+    uint32_t sy = (uint32_t)(py * (float)lcd_bg_area.YSize) + lcd_bg_area.Y0;
+
+    /* Small dot for contour points */
+    if (sx > 1 && sx < lcd_fg_area.XSize - 1 && sy > 1 && sy < lcd_fg_area.YSize - 1)
+    {
+      UTIL_LCD_FillRect(sx - 1, sy - 1, 3, 3, UTIL_LCD_COLOR_CYAN);
+    }
   }
 
+  /* Display text info */
   UTIL_LCD_SetBackColor(0x40000000);
-  UTIL_LCDEx_PrintfAt(0, LINE(2), CENTER_MODE, "Objects %u", nb_rois);
+  UTIL_LCDEx_PrintfAt(0, LINE(2), CENTER_MODE, "Iris: (%.1f, %.1f)", iris_cx, iris_cy);
+  UTIL_LCDEx_PrintfAt(0, LINE(3), CENTER_MODE, "Norm: (%.3f, %.3f)", norm_x, norm_y);
   UTIL_LCDEx_PrintfAt(0, LINE(20), CENTER_MODE, "Inference: %ums", inference_ms);
   UTIL_LCD_SetBackColor(0);
 
@@ -484,6 +602,10 @@ static void Display_NetworkOutput(od_pp_out_t *p_postprocess, uint32_t inference
   ret = HAL_LTDC_ReloadLayer(&hlcd_ltdc, LTDC_RELOAD_VERTICAL_BLANKING, LTDC_LAYER_2);
   assert(ret == HAL_OK);
   lcd_fg_buffer_rd_idx = 1 - lcd_fg_buffer_rd_idx;
+
+  /* UART output: iris center coordinates */
+  printf("IRIS: cx=%.2f cy=%.2f nx=%.4f ny=%.4f inf=%ums\n",
+         iris_cx, iris_cy, norm_x, norm_y, inference_ms);
 }
 
 static void LCD_init(void)
@@ -505,7 +627,7 @@ static void LCD_init(void)
   LayerConfig.X1 = lcd_fg_area.X0 + lcd_fg_area.XSize;
   LayerConfig.Y1 = lcd_fg_area.Y0 + lcd_fg_area.YSize;
   LayerConfig.PixelFormat = LCD_PIXEL_FORMAT_ARGB4444;
-  LayerConfig.Address = (uint32_t) lcd_fg_buffer; /* External XSPI1 PSRAM */
+  LayerConfig.Address = (uint32_t) lcd_fg_buffer;
 
   BSP_LCD_ConfigLayer(0, LTDC_LAYER_2, &LayerConfig);
   UTIL_LCD_SetFuncDriver(&LCD_Driver);
@@ -531,7 +653,7 @@ static void Display_WelcomeScreen(void)
 
     /* Display welcome message */
     UTIL_LCD_SetBackColor(0x40000000);
-    UTIL_LCDEx_PrintfAt(0, LINE(16), CENTER_MODE, "Object Detection");
+    UTIL_LCDEx_PrintfAt(0, LINE(16), CENTER_MODE, "Iris Landmark Detection");
     UTIL_LCDEx_PrintfAt(0, LINE(17), CENTER_MODE, WELCOME_MSG_1);
     UTIL_LCDEx_PrintfAt(0, LINE(18), CENTER_MODE, WELCOME_MSG_2);
     UTIL_LCD_SetBackColor(0);

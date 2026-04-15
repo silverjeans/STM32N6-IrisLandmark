@@ -32,39 +32,32 @@
 #define ASPECT_RATIO_MODE ASPECT_RATIO_CROP
 
 /* Model Related Info */
-#define POSTPROCESS_TYPE    POSTPROCESS_OD_ST_YOLOX_UI
+#define POSTPROCESS_TYPE    POSTPROCESS_CUSTOM
 
 #define COLOR_BGR (0)
 #define COLOR_RGB (1)
 #define COLOR_MODE    COLOR_RGB
 
-/* Classes */
-#define NB_CLASSES   (1)
-#define CLASSES_TABLE const char* classes_table[NB_CLASSES] = {\
-   "person"}\
+/* Camera NN pipe capture size (larger than model input for center-crop) */
+#define CAM_NN_WIDTH   (192)
+#define CAM_NN_HEIGHT  (192)
+/* Center crop ratio: crop center 60% of 192 = 115x115, then resize to 64x64 */
+#define CROP_RATIO     (0.6f)
 
-/* I/O configuration */
-/* Postprocessing ST_YOLO_X configuration */
-#define AI_OD_ST_YOLOX_PP_NB_CLASSES        (1)
-#define AI_OD_ST_YOLOX_PP_L_GRID_WIDTH      (60)
-#define AI_OD_ST_YOLOX_PP_L_GRID_HEIGHT     (60)
-#define AI_OD_ST_YOLOX_PP_L_NB_INPUT_BOXES  (AI_OD_ST_YOLOX_PP_L_GRID_WIDTH * AI_OD_ST_YOLOX_PP_L_GRID_HEIGHT)
-#define AI_OD_ST_YOLOX_PP_M_GRID_WIDTH      (30)
-#define AI_OD_ST_YOLOX_PP_M_GRID_HEIGHT     (30)
-#define AI_OD_ST_YOLOX_PP_M_NB_INPUT_BOXES  (AI_OD_ST_YOLOX_PP_M_GRID_WIDTH * AI_OD_ST_YOLOX_PP_M_GRID_HEIGHT)
-#define AI_OD_ST_YOLOX_PP_S_GRID_WIDTH      (15)
-#define AI_OD_ST_YOLOX_PP_S_GRID_HEIGHT     (15)
-#define AI_OD_ST_YOLOX_PP_S_NB_INPUT_BOXES  (AI_OD_ST_YOLOX_PP_S_GRID_WIDTH * AI_OD_ST_YOLOX_PP_S_GRID_HEIGHT)
-#define AI_OD_ST_YOLOX_PP_NB_ANCHORS        (3)
-static const float32_t AI_OD_ST_YOLOX_PP_L_ANCHORS[2*AI_OD_ST_YOLOX_PP_NB_ANCHORS] = {30.000000, 30.000000, 4.200000, 15.000000, 13.800000, 41.999999};
-static const float32_t AI_OD_ST_YOLOX_PP_M_ANCHORS[2*AI_OD_ST_YOLOX_PP_NB_ANCHORS] = {15.000000, 15.000000, 2.100000, 7.500000, 6.900000, 21.000000};
-static const float32_t AI_OD_ST_YOLOX_PP_S_ANCHORS[2*AI_OD_ST_YOLOX_PP_NB_ANCHORS] = {7.500000, 7.500000, 1.050000, 3.750000, 3.450000, 10.500000};
-#define AI_OD_ST_YOLOX_PP_IOU_THRESHOLD      (0.5)
-#define AI_OD_ST_YOLOX_PP_CONF_THRESHOLD     (0.6)
-#define AI_OD_ST_YOLOX_PP_MAX_BOXES_LIMIT    (100)
+/* Iris Landmark Model Configuration */
+/* Output 1: 213 floats = 71 landmarks x (x, y, z) - eye contour + eyebrow */
+/* Output 2: 15 floats = 5 iris points x (x, y, z) - iris contour */
+#define IRIS_NUM_EYE_LANDMARKS   (71)
+#define IRIS_NUM_IRIS_LANDMARKS  (5)
+#define IRIS_OUTPUT_1_SIZE       (213)  /* 71 * 3 */
+#define IRIS_OUTPUT_2_SIZE       (15)   /* 5 * 3 */
+
+/* Iris landmark indices (within the 5 iris points) */
+/* Index 0 = iris center, 1-4 = iris contour (top, right, bottom, left) */
+#define IRIS_CENTER_INDEX        (0)
 
 /* Display */
-#define WELCOME_MSG_1         "st_yolo_x_nano_480_1.0_0.25_3_st_int8.tflite"
-#define WELCOME_MSG_2         "Model Running in STM32 MCU internal memory"
+#define WELCOME_MSG_1         "iris_landmark_64x64_int8.onnx"
+#define WELCOME_MSG_2         "Iris Landmark - STM32N6 NPU"
 
 #endif

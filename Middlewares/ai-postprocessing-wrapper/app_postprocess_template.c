@@ -2,7 +2,8 @@
  ******************************************************************************
  * @file    app_postprocess_template.c
  * @author  GPM Application Team
- *
+ * @brief   Custom postprocessing stub for Iris Landmark model.
+ *          Actual postprocessing is done directly in main.c.
  ******************************************************************************
  * @attention
  *
@@ -23,13 +24,17 @@
  #if POSTPROCESS_TYPE == POSTPROCESS_CUSTOM
  int32_t app_postprocess_init(void *params_postprocess, stai_network_info *NN_Info)
  {
- // @User must implement its own app_postprocess_init
- return error;
-}
+   (void)params_postprocess;
+   (void)NN_Info;
+   return 0;
+ }
 
-int32_t app_postprocess_run(void *pInput[], int nb_input, void *pOutput, void *pInput_param)
-{
-   // @User must implement its own app_postprocess_run
-   return error;
+ int32_t app_postprocess_run(void *pInput[], int nb_input, void *pOutput, void *pInput_param)
+ {
+   (void)pInput;
+   (void)nb_input;
+   (void)pOutput;
+   (void)pInput_param;
+   return 0;
  }
  #endif
